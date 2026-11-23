@@ -11,6 +11,7 @@ mod overlay;
 mod paths;
 mod setup;
 mod summary;
+mod terminal_captions;
 mod text;
 mod translation;
 mod vad;
@@ -129,6 +130,9 @@ struct LiveArgs {
     /// Keep captions in the terminal. On macOS the default is a floating window.
     #[arg(long, default_value_t = false)]
     cli: bool,
+    /// With `--cli`, print HUD-shaped NDJSON on stdout instead of human text.
+    #[arg(long, default_value_t = false)]
+    json: bool,
     /// Language to read. Speech in the other language is translated into this one.
     #[arg(long, default_value = "ja")]
     primary: String,
@@ -380,9 +384,49 @@ fn run_live(args: LiveArgs) -> Result<()> {
     )?);
     #[cfg(target_os = "macos")]
     if !args.cli {
+        if args.json {
+            anyhow::bail!("--json requires --cli");
+        }
         return run_live_hud(args, langs, Arc::clone(&hear), saved);
     }
-    run_live_session(args, None, None, langs, hear, saved)
+    run_live_cli(args, langs, hear, saved)
+}
+
+fn run_live_cli(
+    args: LiveArgs,
+    langs: Arc<LangPair>,
+    hear: Arc<HearFlags>,
+    saved: Arc<caption_log::CaptionLog>,
+) -> Result<()> {
+    let json = args.json;
+    let running = install_ctrlc()?;
+    let (tx, rx) = bounded::<String>(32);
+    let capture_running = Arc::clone(&running);
+    let ui_langs = Arc::clone(&langs);
+    let session_hear = Arc::clone(&hear);
+    let session_saved = Arc::clone(&saved);
+    let join = std::thread::Builder::new()
+        .name("konnnyaku-live".into())
+        .spawn(move || {
+            let result = run_live_session(
+                args,
+                Some(Arc::clone(&capture_running)),
+                Some(tx),
+                langs,
+                session_hear,
+                session_saved,
+            );
+            capture_running.store(false, Ordering::SeqCst);
+            result
+        })
+        .context("spawn live thread")?;
+    let ui = terminal_captions::run(Arc::clone(&running), rx, ui_langs, hear, saved, json);
+    running.store(false, Ordering::SeqCst);
+    let capture_result = join
+        .join()
+        .map_err(|_| anyhow::anyhow!("live thread panicked"))?;
+    ui?;
+    capture_result
 }
 
 #[cfg(target_os = "macos")]
@@ -463,7 +507,6 @@ fn run_live_session(
         Some(running) => running,
         None => install_ctrlc()?,
     };
-    let show_terminal = captions.is_none();
     let label = hear_label(hear.input(), hear.output(), &output_source);
     let mut input_feed = LiveFeed::new(CaptureSource::Microphone);
     let mut output_feed = LiveFeed::new(output_source);
@@ -565,14 +608,10 @@ fn run_live_session(
     let mut display = TranscriptDisplay::new();
     let mut translation_queue_drops = 0_u64;
 
-    if show_terminal {
-        println!(
-            "Live captions from {label}. Press Ctrl+C to stop. Display {}.",
-            langs.primary().label()
-        );
-    } else {
-        eprintln!("Captions from {label}. Close the window or press Ctrl+C to stop.");
-    }
+    eprintln!(
+        "Captions from {label}. Display {}. Press Ctrl+C to stop.",
+        langs.primary().label()
+    );
     eprintln!(
         "Translated text is in {}. Read it with: konnnyaku captions",
         paths::captions_file().display()

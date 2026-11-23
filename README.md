@@ -34,15 +34,17 @@ Nothing else has to be installed. `setup` uses the system `curl` and `tar`, and 
 ### After install
 
 ```bash
-konnnyaku live --mic                          # microphone
+konnnyaku live --mic                          # microphone (floating window on macOS)
 konnnyaku live --app "Google Chrome"          # one app's playback (all tabs)
 konnnyaku live --loopback                     # default system output
 konnnyaku live --mic --app "Google Chrome"    # both
+konnnyaku live --cli --app "Google Chrome"    # same pipeline in the terminal
+konnnyaku live --cli --json --mic             # HUD-shaped NDJSON on stdout
 konnnyaku apps                                # apps that currently have audio
 konnnyaku captions                            # translated lines as JSON
 ```
 
-With no capture flags, `live` starts the microphone only. `--app` or `--loopback` starts playback capture and turns the microphone off unless you also pass `--mic`. While the window is open, the header **入力** / **出力** buttons toggle microphone and playback without restarting. There is no separate config file.
+With no capture flags, `live` starts the microphone only. `--app` or `--loopback` starts playback capture and turns the microphone off unless you also pass `--mic`. While the window is open, the header **入力** / **出力** buttons toggle microphone and playback without restarting. With `--cli`, the same toggles are keys: `j`/`e` display language, `i`/`o` input/output, `c` clear, `q` quit. There is no separate config file.
 
 Models and captions live in `~/Library/Application Support/konnnyaku`. Set `KONNNYAKU_HOME` to use another directory. In a source checkout that already has `models/asr/zipformer-en`, the working directory is used instead.
 
@@ -118,10 +120,11 @@ cargo run --release -- translate --text "We need to update the server."
 # Batch-translate finalized utterances
 cargo run --release -- translate --file benches/technical_en.txt
 
-# Live translation window (macOS). `--cli` prints in the terminal instead.
+# Live translation window (macOS). `--cli` is the terminal UI; `--json` is NDJSON.
 cargo run --release -- live --mic
 cargo run --release -- live --app "Google Chrome"
 cargo run --release -- live --cli --mic
+cargo run --release -- live --cli --json --app "Google Chrome"
 
 # Meeting note in the terminal. Writes meetings/latest.json while it listens.
 cargo run --release -- summary
