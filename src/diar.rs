@@ -15,16 +15,19 @@ use sherpa_onnx::{
     SpeakerEmbeddingExtractorConfig,
 };
 
-/// Confident same-speaker match. A weaker score still reuses the nearest voice.
+/// Confident same-speaker match across utterances.
 const MATCH_COSINE: f32 = 0.50;
-/// Only a clearly different, long enough voice opens a new speaker id.
-const NEW_SPEAKER_COSINE: f32 = 0.38;
-const MIN_NEW_SECS: f32 = 1.5;
+/// Open a new session id when the best match is below this and the turn is long enough.
+const OPEN_SPEAKER_COSINE: f32 = 0.45;
+/// Within one clip, merge locals only when they are at least this similar.
+/// Real different speakers on CAM++ often land near 0.28–0.35.
+const SAME_VOICE_COSINE: f32 = 0.40;
+const MIN_NEW_SECS: f32 = 1.0;
 /// Ignore blips shorter than the recognizers will transcribe.
 const MIN_TURN_SECS: f32 = 0.5;
 /// A second voice below this length, or this share of the clip, stays one speaker.
-const MIN_OTHER_SECS: f32 = 1.0;
-const MIN_OTHER_SHARE: f32 = 0.30;
+const MIN_OTHER_SECS: f32 = 0.7;
+const MIN_OTHER_SHARE: f32 = 0.18;
 /// Join adjacent slices from the same person when the gap is only a breath.
 const MERGE_GAP_SECS: f32 = 0.35;
 const MAX_SPEAKERS: usize = 12;
@@ -102,7 +105,7 @@ impl SpeakerBook {
         }
         let open = self.speakers.len() < MAX_SPEAKERS
             && seconds >= MIN_NEW_SECS
-            && (self.speakers.is_empty() || best < NEW_SPEAKER_COSINE);
+            && (self.speakers.is_empty() || best < OPEN_SPEAKER_COSINE);
         if open {
             self.next += 1;
             let id = self.next;
@@ -112,6 +115,7 @@ impl SpeakerBook {
             });
             return id;
         }
+        // Short or only mildly different voices stay with the nearest enrolled id.
         if best_id != 0 {
             return best_id;
         }
@@ -252,39 +256,39 @@ impl Diarizer {
             return self.whole_clip(&audio, model_rate);
         }
 
-        let mut locals = Vec::new();
+        let mut kept_locals = Vec::new();
+        let mut representatives = Vec::new();
         for (local, (total, parts)) in &grouped {
             if *total < MIN_OTHER_SECS {
                 continue;
             }
+            // Pool for the same-voice gate: a single long slice can look closer
+            // across speakers than the speaker's full contribution.
             let pooled = pool_parts(&audio, parts);
-            if let Some(embedding) = self.embed_window(&pooled, model_rate) {
-                locals.push((*local, embedding));
-            }
+            let Some(embedding) = self.embed_window(&pooled, model_rate) else {
+                continue;
+            };
+            let Some(normalized) = unit(embedding) else {
+                continue;
+            };
+            kept_locals.push(*local);
+            representatives.push(normalized);
         }
-        if locals.len() <= 1 {
+        if kept_locals.len() <= 1 {
             return self.whole_clip(&audio, model_rate);
         }
-        let units: Vec<Vec<f32>> = locals
-            .iter()
-            .filter_map(|(_, embedding)| unit(embedding.clone()))
-            .collect();
-        if units.len() != locals.len() {
-            return self.whole_clip(&audio, model_rate);
-        }
-        if one_voice(&voice_groups(&units)) {
+        if one_voice(&voice_groups(&representatives)) {
             tracing::debug!(
-                speakers = locals.len(),
+                speakers = kept_locals.len(),
                 "kept one speaker; the other voices in this clip were not clearly different"
             );
             return self.whole_clip(&audio, model_rate);
         }
-        let embeddings: HashMap<i32, Vec<f32>> = locals.into_iter().collect();
+        let allowed: HashMap<i32, ()> = kept_locals.into_iter().map(|local| (local, ())).collect();
 
         let mut turns: Vec<SpeechTurn> = Vec::new();
         for segment in segments {
-            if segment.end - segment.start < MIN_TURN_SECS
-                || !embeddings.contains_key(&segment.speaker)
+            if segment.end - segment.start < MIN_TURN_SECS || !allowed.contains_key(&segment.speaker)
             {
                 continue;
             }
@@ -293,15 +297,24 @@ impl Diarizer {
                 && segment.start - last.end < MERGE_GAP_SECS
             {
                 last.end = segment.end;
+                last.embedding = None;
                 continue;
             }
             turns.push(SpeechTurn {
                 local: segment.speaker,
-                embedding: embeddings.get(&segment.speaker).cloned(),
+                embedding: None,
                 start: segment.start,
                 end: segment.end,
             });
         }
+        for turn in &mut turns {
+            let start = secs_to_index(turn.start, model_rate as u32, audio.len());
+            let end = secs_to_index(turn.end, model_rate as u32, audio.len());
+            if end > start {
+                turn.embedding = self.embed_window(&audio[start..end], model_rate);
+            }
+        }
+        turns.retain(|turn| turn.embedding.is_some());
         if turns.is_empty() {
             self.whole_clip(&audio, model_rate)
         } else {
@@ -408,14 +421,14 @@ fn pool_parts(audio: &[f32], parts: &[(usize, usize)]) -> Vec<f32> {
     pooled
 }
 
-/// Group indexes of unit embeddings. Voices at or above [`NEW_SPEAKER_COSINE`]
+/// Group indexes of unit embeddings. Voices at or above [`SAME_VOICE_COSINE`]
 /// share a group, so a change in pitch does not become a second person.
 fn voice_groups(embeddings: &[Vec<f32>]) -> Vec<usize> {
     let n = embeddings.len();
     let mut parent: Vec<usize> = (0..n).collect();
     for i in 0..n {
         for j in (i + 1)..n {
-            if dot(&embeddings[i], &embeddings[j]) >= NEW_SPEAKER_COSINE {
+            if dot(&embeddings[i], &embeddings[j]) >= SAME_VOICE_COSINE {
                 let left = find(&mut parent, i);
                 let right = find(&mut parent, j);
                 if left != right {
@@ -529,15 +542,20 @@ mod tests {
         let brief = book.assign(vec![0.0, 1.0], 0.6);
         assert_eq!(brief, first);
         assert_eq!(book.speakers.len(), 1);
+        let longer = book.assign(vec![0.0, 1.0], 1.2);
+        assert_eq!(longer, 2);
+        assert_eq!(book.speakers.len(), 2);
         assert!(single_voice(&[5.0, 0.4]));
-        assert!(single_voice(&[4.0, 0.8]));
-        assert!(!single_voice(&[3.0, 2.0]));
+        assert!(single_voice(&[4.0, 0.6]));
+        assert!(!single_voice(&[3.0, 1.0]));
     }
 
     #[test]
     fn a_change_in_pitch_stays_one_voice() {
         let same = voice_groups(&[vec![1.0, 0.0], vec![0.8, 0.6]]);
         assert!(one_voice(&same), "{same:?}");
+        let mild = voice_groups(&[vec![1.0, 0.0], vec![0.95, 0.3122]]);
+        assert!(one_voice(&mild), "{mild:?}");
         let apart = voice_groups(&[vec![1.0, 0.0], vec![0.0, 1.0]]);
         assert_ne!(apart[0], apart[1]);
     }
@@ -567,6 +585,7 @@ mod tests {
         let audio = vec![1.0; 16_000];
         assert_eq!(slice_turn(16_000, &audio, &turns[0]).len(), 16_000);
     }
+
 
     #[test]
     fn loads_and_separates_two_english_speakers_when_requested() {
